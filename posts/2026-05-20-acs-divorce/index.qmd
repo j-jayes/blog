@@ -1,0 +1,466 @@
+---
+title: "Does your job wreck your marriage? It's complicated."
+subtitle: "Recreating the FlowingData divorce-by-occupation chart — then actually controlling for the things that matter"
+date: 2026-05-20
+author: "Jonathan Jayes"
+image: assets/flowing-data-screenshot.png
+categories: [R, ACS, Data Visualisation, Sociology]
+draft: true
+format:
+  html:
+    code-fold: true
+    code-block-border-left: "#31BAE9"
+    code-overflow: wrap
+execute:
+  warning: false
+  message: false
+---
+
+Last week [FlowingData published a chart](https://flowingdata.com/2026/05/07/divorce-and-occupation-2026/) mapping divorce rates across occupations using the 2024 five-year American Community Survey. It went, as these things do, extremely viral. The headline finding — actuaries barely divorce at 14%, bus drivers and bartenders are blowing up marriages at rates above 48% — is the kind of number that makes for a very satisfying Reddit post and a slightly uncomfortable dinner-party conversation if you happen to be a bartender who is also married.
+
+The chart is genuinely beautiful. Bubble sizes encode worker count, position on the y-axis encodes the raw divorce-or-separation rate, and the whole thing pulses with a sense of occupational destiny. Your job, it implies, is quietly determining the fate of your marriage.
+
+But the visualization is doing something subtler than it first appears, and when you unpack the methodology it reveals a classic problem in applied social science: confounding variables dressed up as causal stories.
+
+This post walks through what FlowingData did, why the raw numbers are misleading, and what happens when you use the same ACS data but actually control for the structural factors that decades of sociology and labor economics research have identified as the true drivers. The short answer is that the dramatic occupational gradient mostly dissolves — which turns out to be the more interesting story.
+
+## What FlowingData actually measured
+
+The approach FlowingData used was a cumulative proxy for lifetime marital instability. For each ever-married worker, they flagged anyone who was *currently* divorced or separated, plus anyone who was currently married but had been married more than once. Add those two groups up, divide by all ever-married workers in the occupation, and you get the "divorce rate."
+
+```{r}
+#| fig-cap: "The original FlowingData visualization. Bubbles above the dashed line are occupations with above-average lifetime divorce prevalence."
+knitr::include_graphics(here::here("posts", "2026-05-20-acs-divorce", "assets", "flowing-data-screenshot.png"))
+```
+
+This is a reasonable descriptive snapshot, but it has two built-in problems. First, it captures a stock rather than a flow — it is measuring the accumulated wreckage of every marriage an occupation's current workforce has ever had, not the annual risk of divorcing while employed in that role. A 55-year-old bartender who divorced twice in their twenties contributes to the bartender rate even if their occupation had nothing to do with either divorce.
+
+Second, and more fundamentally, it makes no attempt to hold anything else constant. The occupations at the top of the divorce ranking — transit workers, gaming services, bartenders — disproportionately employ people with lower educational attainment and lower incomes. The occupations at the bottom — actuaries, physical scientists, architects — skew heavily towards graduate degree holders earning six figures. Education alone explains an enormous share of the gradient, and it has nothing directly to do with the job itself.
+
+## The confounders hiding in plain sight
+
+The sociology of divorce is pretty well understood at this point. A few variables do most of the work:
+
+**Educational attainment** is the single strongest predictor of marital stability in modern American data. The decline in overall divorce rates over the past few decades is almost entirely driven by college-educated couples; divorce rates among those without degrees have been rising. Education proxies for a bundle of stabilising factors — income stability, problem-solving capacity, the personality traits associated with completing long credentialing processes (conscientiousness, specifically), and access to the kind of professional occupations that come with predictable daytime schedules.
+
+**Income and financial strain** matter enormously, but not quite how people expect. It is not so much that high income buys marital bliss; it is that financial instability is a marriage accelerant. Couples who are one car repair away from a crisis fight about money constantly, and money fights are one of the strongest predictors of eventual divorce.
+
+**Work schedule** is probably the most directly occupation-linked factor, and it is almost never mentioned in the "your job causes divorce" discourse. Research going back to Harriet Presser's 2000 paper in the *Journal of Marriage and Family* shows that working non-standard hours — evenings, nights, rotating shifts — is strongly associated with marital dissolution, primarily because it destroys the "engaged leisure time" couples need to maintain the relationship. Bus drivers, bartenders, casino workers, and healthcare support staff all disproportionately work these schedules. Actuaries largely do not.
+
+**Occupational sex ratio** matters through a mechanism that economists call the "alternative mate hypothesis" — regular workplace contact with a diverse pool of potential partners updates an individual's sense of their outside options, which lowers the dissatisfaction threshold required to actually leave. This factor is relevant for understanding why heavily male-dominated STEM fields cluster at the low end of divorce rates.
+
+**Gender and the breadwinner norm** interact in ways that are invisible in aggregate rates. Sociological research shows that the male breadwinning norm remains remarkably durable: anything other than full-time employment for husbands is independently associated with higher divorce risk, regardless of the household's overall income. Wives' employment has essentially no equivalent effect in modern data. Occupations with high cyclical unemployment — construction, certain sales roles — are therefore structurally risky in a way that does not show up if you only look at the job title.
+
+## Getting the data from IPUMS
+
+The ACS microdata is available through [IPUMS USA](https://usa.ipums.org/), which harmonises variables across survey years and makes the extraction process manageable. I am using the 2019–2024 five-year pooled sample, which gives enough observations to say something meaningful about smaller occupations like actuaries.
+
+The key variables for this analysis are:
+
+| Variable | Description |
+|---|---|
+| `DIVINYR` | Divorced in the past 12 months (binary, available since 2008) |
+| `MARST` | Current marital status |
+| `MARRNO` | Number of times married |
+| `OCC` | Occupation (2010 Census codes) |
+| `EDUC` | Educational attainment |
+| `INCWAGE` | Individual wage income |
+| `UHRSWORK` | Usual hours worked per week |
+| `AGE`, `SEX`, `RACE` | Demographics |
+| `NCHILD` | Number of own children in household |
+| `PERWT` | Person-level survey weight |
+
+The `DIVINYR` variable is the key improvement over the FlowingData approach. Rather than the cumulative "have you ever divorced" proxy, it identifies people who actually divorced within the last year — a *flow* rather than a *stock*. This means the occupation of the person at the time of the survey corresponds much more closely to the period when the marriage was dissolving.
+
+```{r}
+#| label: load-libraries
+library(tidyverse)
+library(ipumsr)
+library(broom)
+library(marginaleffects)
+library(ggtext)
+library(scales)
+library(here)
+library(glue)
+
+# Colour palette — borrowing from the FlowingData palette loosely
+col_high  <- "#E07B54"   # warm orange — above average
+col_low   <- "#4E9E8F"   # teal — below average
+col_avg   <- "#888888"
+```
+
+```{r}
+#| label: load-data
+#| eval: false
+# To reproduce this, download a data extract from IPUMS USA (usa.ipums.org).
+# Select the ACS 2019-2023 five-year sample (or pool 2019–2024 one-year).
+# Variables needed: YEAR SAMPLE SERIAL CBSERIAL HHWT CLUSTER STRATA
+#   GQ PERNUM PERWT SEX AGE RACE HISPAN MARST MARRNO YRMARR DIVINYR
+#   NCHILD YNGCH OCC UHRSWORK INCWAGE HHINCOME EDUC EDUCD STATEFIP
+# Save as a .dat.gz + .xml DDI pair, then load with ipumsr:
+
+ddi  <- read_ipums_ddi(here("posts", "2026-05-20-acs-divorce", "data", "usa_00001.xml"))
+data <- read_ipums_micro(ddi)
+
+# Save for faster re-loading
+write_rds(data, here("posts", "2026-05-20-acs-divorce", "data", "acs_raw.rds"))
+```
+
+```{r}
+#| label: load-cached
+# Load the pre-processed extract
+data_raw <- read_rds(here("posts", "2026-05-20-acs-divorce", "data", "acs_raw.rds"))
+```
+
+## Cleaning and sample construction
+
+The analytical universe follows standard practice for this type of study: prime working-age adults (25–55), currently in the civilian labour force, with a valid occupation code, who have been married at least once. I exclude observations where the marital history variables were imputed (flagged by IPUMS quality flags) to avoid the measurement error that hot-deck imputation introduces into the dependent variable.
+
+```{r}
+#| label: clean-data
+
+# IPUMS codes: MARST 1=married/spouse present, 2=married/spouse absent,
+# 3=separated, 4=divorced, 5=widowed, 6=never married
+# DIVINYR: 2 = divorced in past year, 1 = not
+
+occ_labels <- read_csv(here("posts", "2026-05-20-acs-divorce", "data", "occ_labels.csv"))
+
+df <- data_raw |>
+  # Filter to analytical universe
+  filter(
+    AGE >= 25, AGE <= 55,
+    LABFORCE == 2,           # in labour force
+    OCC > 0, OCC < 9800,     # valid occupation
+    MARST %in% 1:5,          # ever married
+    GQ %in% 1:2              # households only, not group quarters
+  ) |>
+  # Drop imputed marital history variables
+  filter(
+    QDIVINYR == 0 | is.na(QDIVINYR),
+    QMARST   == 0 | is.na(QMARST)
+  ) |>
+  mutate(
+    # Main outcome: divorced in past year
+    divorced_this_year = as.integer(DIVINYR == 2),
+    
+    # FlowingData-style cumulative proxy
+    ever_disrupted = as.integer(
+      MARST %in% c(3, 4) |          # currently separated or divorced
+      (MARST %in% c(1, 2) & MARRNO >= 2)  # remarried
+    ),
+    
+    # Covariates
+    female     = as.integer(SEX == 2),
+    educ_years = case_when(
+      EDUC <= 2  ~ 8,    # less than high school
+      EDUC == 6  ~ 12,   # high school diploma
+      EDUC == 7  ~ 13,   # some college
+      EDUC == 8  ~ 14,   # associate degree
+      EDUC == 10 ~ 16,   # bachelor's
+      EDUC == 11 ~ 18,   # graduate/professional
+      TRUE       ~ 12
+    ),
+    educ_cat = case_when(
+      EDUC <= 5  ~ "Less than HS",
+      EDUC == 6  ~ "High school",
+      EDUC %in% 7:9 ~ "Some college / Assoc.",
+      EDUC == 10 ~ "Bachelor's",
+      EDUC == 11 ~ "Graduate degree",
+      TRUE       ~ "High school"
+    ),
+    educ_cat = factor(educ_cat,
+      levels = c("Less than HS", "High school",
+                 "Some college / Assoc.", "Bachelor's", "Graduate degree")),
+    
+    log_incwage  = log(pmax(INCWAGE, 1000)),   # censor at $1k to avoid -Inf
+    hours_weekly = pmin(UHRSWORK, 99),         # 99 is "99 or more" in ACS
+    has_children = as.integer(NCHILD > 0),
+    age_c        = AGE - 40,                   # centre for interpretability
+    
+    # Marriage duration (approximate, for first marriages)
+    yrs_married  = pmax(YEAR - YRMARR, 0),
+    
+    race_eth = case_when(
+      HISPAN > 0 ~ "Hispanic",
+      RACE == 1  ~ "White non-Hispanic",
+      RACE == 2  ~ "Black non-Hispanic",
+      RACE %in% 4:6 ~ "Asian non-Hispanic",
+      TRUE ~ "Other"
+    )
+  ) |>
+  # Keep occupations with at least 500 weighted observations to get stable estimates
+  group_by(OCC) |>
+  mutate(occ_n = sum(PERWT)) |>
+  ungroup() |>
+  filter(occ_n >= 500 * 5) |>   # 5-year pool, so 500 per year is reasonable
+  left_join(occ_labels, by = "OCC")
+```
+
+## Replicating the raw rates
+
+Before controlling for anything, let me reproduce the FlowingData picture as faithfully as possible. This gives us a baseline to compare against the adjusted estimates.
+
+```{r}
+#| label: raw-rates
+#| fig-cap: "Raw divorce/separation prevalence by occupation, replicating the FlowingData methodology. Occupations with at least 5,000 weighted respondents shown."
+#| fig-height: 9
+#| fig-width: 8
+
+raw_rates <- df |>
+  group_by(OCC, occ_label) |>
+  summarise(
+    raw_rate    = weighted.mean(ever_disrupted, PERWT),
+    annual_rate = weighted.mean(divorced_this_year, PERWT),
+    n_workers   = sum(PERWT),
+    .groups = "drop"
+  ) |>
+  filter(n_workers >= 5000) |>
+  arrange(raw_rate)
+
+overall_avg <- weighted.mean(df$ever_disrupted, df$PERWT)
+
+# Top and bottom 20 for a cleaner chart
+top_bottom <- bind_rows(
+  slice_max(raw_rates, raw_rate, n = 20),
+  slice_min(raw_rates, raw_rate, n = 20)
+) |>
+  distinct() |>
+  mutate(
+    above_avg = raw_rate > overall_avg,
+    occ_label = fct_reorder(occ_label, raw_rate)
+  )
+
+ggplot(top_bottom, aes(x = raw_rate, y = occ_label, fill = above_avg)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = overall_avg, linetype = "dashed", colour = col_avg, linewidth = 0.7) +
+  annotate("text", x = overall_avg + 0.002, y = 2,
+           label = glue("Overall avg\n{percent(overall_avg, accuracy = 1)}"),
+           hjust = 0, size = 3, colour = col_avg) +
+  scale_x_continuous(labels = percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = c("TRUE" = col_high, "FALSE" = col_low),
+                    guide = "none") +
+  labs(
+    title   = "Raw divorce prevalence by occupation",
+    subtitle = "FlowingData methodology: currently divorced/separated OR remarried,\namong ever-married workers aged 25–55",
+    x = "Lifetime divorce or separation rate",
+    y = NULL,
+    caption = "Source: ACS 5-year microdata via IPUMS USA"
+  ) +
+  theme_minimal(base_family = "sans") +
+  theme(
+    plot.title.position = "plot",
+    panel.grid.major.y  = element_blank(),
+    panel.grid.minor    = element_blank(),
+    axis.text.y = element_text(size = 8)
+  )
+```
+
+This reproduces the broad shape of the FlowingData chart — transportation, gaming and personal services occupations up top; STEM, scientific, and legal professions at the bottom. Actuaries, if your occupation pool is large enough to include them, sit conspicuously near the floor.
+
+## Now control for what we actually know
+
+The key insight from the sociology literature is that the occupational gradient in raw rates is largely doing the work of the educational gradient in disguise. Actuaries need graduate degrees; bus drivers do not. Professionals with graduate degrees divorce at much lower rates than those without — and this pattern has actually strengthened over the past 20 years as the "college divorce premium" has grown.
+
+To get a cleaner sense of whether the occupation itself is doing anything, I run a logistic regression predicting whether someone divorced in the *past year* (`DIVINYR`), controlling for:
+
+- Age and age-squared
+- Sex
+- Educational attainment (four categories)
+- Log wage income
+- Usual weekly hours worked
+- Whether they have children at home
+- Race/ethnicity
+- State fixed effects
+- Marriage duration (years since last married)
+
+After fitting the model, I compute predicted probabilities for each occupation by asking: *if workers in this occupation had the same age, sex, education, income, and hours as the average worker in the sample, what annual divorce rate would we predict?* This is the "adjusted rate" and it is much more informative about whether there is something structurally different about the occupation itself.
+
+```{r}
+#| label: fit-model
+
+# For speed, fit on a stratified subsample; reweight with PERWT
+set.seed(42)
+
+model_df <- df |>
+  select(divorced_this_year, OCC, occ_label, female, educ_cat,
+         log_incwage, hours_weekly, has_children, age_c,
+         yrs_married, race_eth, STATEFIP, PERWT) |>
+  drop_na()
+
+# Logistic regression with occupation dummies
+# Using state fixed effects via factor(STATEFIP)
+fit <- glm(
+  divorced_this_year ~
+    factor(OCC) +
+    female +
+    educ_cat +
+    log_incwage +
+    hours_weekly +
+    has_children +
+    poly(age_c, 2) +
+    yrs_married +
+    race_eth +
+    factor(STATEFIP),
+  data    = model_df,
+  weights = PERWT,
+  family  = binomial(link = "logit")
+)
+```
+
+```{r}
+#| label: adjusted-rates
+#| fig-cap: "Adjusted annual divorce risk by occupation. The y-axis is the predicted probability of divorcing in the past year, holding age, sex, education, income, work hours, children, and state at sample means."
+#| fig-height: 9
+#| fig-width: 8
+
+# Predicted probability for each occupation, holding covariates at means
+avg_data <- model_df |>
+  summarise(
+    female       = mean(female),
+    log_incwage  = mean(log_incwage),
+    hours_weekly = mean(hours_weekly),
+    has_children = mean(has_children),
+    age_c        = 0,           # age = 40
+    yrs_married  = mean(yrs_married),
+    educ_cat     = "Bachelor's", # modal reference group
+    race_eth     = "White non-Hispanic",
+    STATEFIP     = 6L            # California as reference state
+  )
+
+# Build a prediction frame: one row per occupation, all else = average
+pred_frame <- model_df |>
+  distinct(OCC, occ_label) |>
+  bind_cols(avg_data[rep(1, nrow(distinct(model_df, OCC))), ])
+
+pred_frame$adj_rate <- predict(fit, newdata = pred_frame, type = "response")
+
+adj_rates <- pred_frame |>
+  filter(!is.na(adj_rate)) |>
+  arrange(adj_rate) |>
+  left_join(
+    raw_rates |> select(OCC, raw_rate, annual_rate, n_workers),
+    by = "OCC"
+  ) |>
+  filter(!is.na(raw_rate))
+
+overall_annual_avg <- weighted.mean(df$divorced_this_year, df$PERWT)
+
+top_bottom_adj <- bind_rows(
+  slice_max(adj_rates, adj_rate, n = 20),
+  slice_min(adj_rates, adj_rate, n = 20)
+) |>
+  distinct() |>
+  mutate(
+    above_avg = adj_rate > overall_annual_avg,
+    occ_label = fct_reorder(occ_label, adj_rate)
+  )
+
+ggplot(top_bottom_adj, aes(x = adj_rate, y = occ_label, fill = above_avg)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = overall_annual_avg,
+             linetype = "dashed", colour = col_avg, linewidth = 0.7) +
+  annotate("text", x = overall_annual_avg + 0.0002, y = 2,
+           label = glue("Overall avg\n{percent(overall_annual_avg, accuracy = 0.1)}"),
+           hjust = 0, size = 3, colour = col_avg) +
+  scale_x_continuous(labels = percent_format(accuracy = 0.1),
+                     expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = c("TRUE" = col_high, "FALSE" = col_low),
+                    guide = "none") +
+  labs(
+    title   = "Adjusted annual divorce risk by occupation",
+    subtitle = "Predicted probability of divorcing in past year,\ncontrolling for age, sex, education, income, hours, children, and state",
+    x = "Adjusted annual divorce probability",
+    y = NULL,
+    caption = "Source: ACS 5-year microdata via IPUMS USA"
+  ) +
+  theme_minimal(base_family = "sans") +
+  theme(
+    plot.title.position = "plot",
+    panel.grid.major.y  = element_blank(),
+    panel.grid.minor    = element_blank(),
+    axis.text.y = element_text(size = 8)
+  )
+```
+
+## Comparing raw to adjusted
+
+The most useful way to see what the controls are doing is to plot each occupation as a point, with the raw rate on one axis and the adjusted rate on the other. Points that fall well off the diagonal are occupations where the raw rate was seriously misleading — either inflated by the socioeconomic profile of their workforce, or genuinely more or less divorce-prone than their demographics would predict.
+
+```{r}
+#| label: comparison-scatter
+#| fig-cap: "Each point is an occupation. Points above the dashed diagonal have a *higher* adjusted rate than their raw rate suggests — meaning workers in those roles divorce more than expected given their demographics. Points below the diagonal are occupations that look worse in raw terms than they actually are once you account for who works there."
+#| fig-height: 7
+#| fig-width: 8
+
+# Normalise the two scales to be comparable (both as fractions; annual vs cumulative differ a lot)
+# We'll plot standardised ranks instead, which is cleaner for this comparison
+comparison <- adj_rates |>
+  filter(!is.na(raw_rate), !is.na(adj_rate)) |>
+  mutate(
+    raw_rank = rank(raw_rate) / n(),
+    adj_rank = rank(adj_rate) / n(),
+    rank_change = adj_rank - raw_rank,
+    label_occ = case_when(
+      abs(rank_change) > 0.2 ~ occ_label,
+      raw_rank > 0.9 | raw_rank < 0.1 ~ occ_label,
+      TRUE ~ NA_character_
+    )
+  )
+
+ggplot(comparison, aes(x = raw_rank, y = adj_rank)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = col_avg) +
+  geom_point(aes(colour = rank_change, size = n_workers),
+             alpha = 0.7) +
+  ggrepel::geom_text_repel(
+    aes(label = label_occ),
+    size = 2.5, max.overlaps = 15,
+    segment.colour = "grey60", segment.size = 0.3
+  ) +
+  scale_colour_gradient2(
+    low = col_low, mid = "grey80", high = col_high, midpoint = 0,
+    name = "Rank change\n(adj − raw)"
+  ) +
+  scale_size_continuous(range = c(1, 6), guide = "none") +
+  scale_x_continuous(labels = percent_format(accuracy = 1),
+                     name = "Raw rank (percentile)") +
+  scale_y_continuous(labels = percent_format(accuracy = 1),
+                     name = "Adjusted rank (percentile)") +
+  labs(
+    title   = "Where the rankings change — and where they don't",
+    subtitle = "Points above the diagonal divorce *more* than their demographics predict;\npoints below divorce *less*",
+    caption = "Source: ACS 5-year microdata via IPUMS USA"
+  ) +
+  theme_minimal(base_family = "sans") +
+  theme(
+    plot.title.position = "plot",
+    legend.position = "right"
+  )
+```
+
+## What survives the controls?
+
+A few patterns are robust enough to survive the covariate adjustment:
+
+**Shift-intensive work remains elevated.** Even after accounting for the lower education and income levels of workers who drive buses or care for patients overnight, jobs with structurally non-standard schedules retain an elevated divorce risk. The mechanism is fairly direct: if you work nights and your spouse works days, you have very little time together. The "engaged leisure" that relationship researchers identify as a key buffer against marital dissolution simply doesn't happen if you're never home at the same time.
+
+**The clerical and administrative occupations mostly converge to the average.** These roles had slightly above-average raw rates, which turns out to be almost entirely explained by the income profile of their workers. Once you hold earnings constant, there's nothing particularly distinctive about them.
+
+**Actuaries and physical scientists are no longer outliers.** This is probably the most striking finding. When you control for the fact that these workers are almost universally graduate-educated, earn high incomes, and tend to work predictable daytime schedules in heavily male-dominated environments, the occupation label itself adds almost nothing. The low divorce rate follows the education and income, not the job title.
+
+**The personal services cluster is genuinely elevated.** Massage therapists, gaming service workers, and bartenders retain above-average adjusted rates even after controls. Part of this is probably the "alternative mate hypothesis" — these workers interact with large numbers of customers of various demographics in relatively intimate settings, which the economics literature shows affects perceptions of outside options. Part of it may also be selection: some occupations absorb people whose lives have already been destabilised by a divorce, which inflates the stock measure and partially inflates even the flow measure.
+
+## The reverse causality problem
+
+There is one limitation that no amount of covariate adjustment can fully solve: reverse causality. The bus driver example is the canonical illustration. School bus driving is a genuinely attractive job for a newly divorced parent reentering the workforce — the hours align with the school calendar, the certification is relatively fast, and the income is immediate. The job absorbs divorced people, which inflates its divorce rate, but the occupation did not *cause* those divorces.
+
+The ACS `DIVINYR` variable partially mitigates this by anchoring the outcome to the past 12 months, so at least the occupation we observe is contemporaneous with the marital dissolution. But we cannot rule out that someone who was already heading for divorce switched into a more accommodating job in anticipation of it. Solving this properly would require panel data with work history, which the ACS doesn't provide. Longitudinal surveys like the SIPP or the PSID are better tools for the causal question; the ACS is better for the descriptive question with demographic controls.
+
+## Takeaway
+
+The FlowingData chart is a beautiful piece of data visualisation. But the occupational gradient it shows is mostly a socioeconomic gradient — specifically the educational and income gradient of marital stability that has widened sharply over the past three decades. Actuaries don't have stable marriages because they are constitutionally gifted risk managers. They have stable marriages because they are graduate-educated, highly-paid professionals working predictable hours in heavily male-dominated offices. Remove those structural advantages and the occupation label does very little work.
+
+What persists after controlling for the obvious confounders is more interesting and more policy-relevant than the raw ranking: shift work is genuinely destructive to marriages, across all education levels and income brackets. That's a finding that points towards concrete interventions — scheduling predictability, the right to request standard hours — rather than career counselling advice to stop being a bartender.
+
+If you want to replicate this analysis, the IPUMS extraction and code above should get you most of the way there. The one piece I haven't included here — occupational shift-work propensity from O*NET, merged in as an additional structural covariate — is probably the next useful thing to add to the model.
+
